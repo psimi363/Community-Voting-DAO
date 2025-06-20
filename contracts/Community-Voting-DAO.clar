@@ -1,0 +1,195 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u101))
+(define-constant ERR_VOTING_ENDED (err u102))
+(define-constant ERR_VOTING_ACTIVE (err u103))
+(define-constant ERR_ALREADY_VOTED (err u104))
+(define-constant ERR_INSUFFICIENT_TOKENS (err u105))
+(define-constant ERR_PROPOSAL_NOT_PASSED (err u106))
+(define-constant ERR_ALREADY_EXECUTED (err u107))
+(define-constant ERR_INVALID_DURATION (err u108))
+
+(define-data-var proposal-counter uint u0)
+(define-data-var min-tokens-to-propose uint u1000)
+(define-data-var voting-duration uint u1440)
+
+(define-map proposals
+  uint
+  {
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    proposer: principal,
+    start-block: uint,
+    end-block: uint,
+    yes-votes: uint,
+    no-votes: uint,
+    executed: bool,
+    execution-payload: (optional (string-ascii 200))
+  }
+)
+
+(define-map votes
+  { proposal-id: uint, voter: principal }
+  { vote: bool, tokens: uint }
+)
+
+(define-map member-tokens
+  principal
+  uint
+)
+
+(define-map proposal-voters
+  { proposal-id: uint, voter: principal }
+  bool
+)
+
+(define-public (initialize-member (member principal) (tokens uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (ok (map-set member-tokens member tokens))
+  )
+)
+
+(define-public (add-tokens (member principal) (tokens uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (let ((current-tokens (default-to u0 (map-get? member-tokens member))))
+      (ok (map-set member-tokens member (+ current-tokens tokens)))
+    )
+  )
+)
+
+(define-public (create-proposal 
+  (title (string-ascii 100))
+  (description (string-ascii 500))
+  (execution-payload (optional (string-ascii 200)))
+)
+  (let (
+    (proposer-tokens (default-to u0 (map-get? member-tokens tx-sender)))
+    (proposal-id (+ (var-get proposal-counter) u1))
+    (current-block stacks-block-height)
+  )
+    (asserts! (>= proposer-tokens (var-get min-tokens-to-propose)) ERR_INSUFFICIENT_TOKENS)
+    (map-set proposals proposal-id {
+      title: title,
+      description: description,
+      proposer: tx-sender,
+      start-block: current-block,
+      end-block: (+ current-block (var-get voting-duration)),
+      yes-votes: u0,
+      no-votes: u0,
+      executed: false,
+      execution-payload: execution-payload
+    })
+    (var-set proposal-counter proposal-id)
+    (ok proposal-id)
+  )
+)
+(define-public (vote (proposal-id uint) (support bool))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (voter-tokens (default-to u0 (map-get? member-tokens tx-sender)))
+    (current-block stacks-block-height)
+    (has-voted (default-to false (map-get? proposal-voters { proposal-id: proposal-id, voter: tx-sender })))
+  )
+    (asserts! (> voter-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    (asserts! (not has-voted) ERR_ALREADY_VOTED)
+    (asserts! (>= current-block (get start-block proposal)) ERR_VOTING_ACTIVE)
+    (asserts! (< current-block (get end-block proposal)) ERR_VOTING_ENDED)
+    
+    (map-set votes { proposal-id: proposal-id, voter: tx-sender } { vote: support, tokens: voter-tokens })
+    (map-set proposal-voters { proposal-id: proposal-id, voter: tx-sender } true)
+    
+    (if support
+      (map-set proposals proposal-id (merge proposal { yes-votes: (+ (get yes-votes proposal) voter-tokens) }))
+      (map-set proposals proposal-id (merge proposal { no-votes: (+ (get no-votes proposal) voter-tokens) }))
+    )
+    (ok true)
+  )
+)
+(define-public (execute-proposal (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (asserts! (>= current-block (get end-block proposal)) ERR_VOTING_ACTIVE)
+    (asserts! (not (get executed proposal)) ERR_ALREADY_EXECUTED)
+    (asserts! (> (get yes-votes proposal) (get no-votes proposal)) ERR_PROPOSAL_NOT_PASSED)
+    
+    (map-set proposals proposal-id (merge proposal { executed: true }))
+    (ok true)
+  )
+)
+
+(define-public (set-voting-duration (new-duration uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> new-duration u0) ERR_INVALID_DURATION)
+    (ok (var-set voting-duration new-duration))
+  )
+)
+
+(define-public (set-min-tokens-to-propose (new-min uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (ok (var-set min-tokens-to-propose new-min))
+  )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? proposals proposal-id)
+)
+
+(define-read-only (get-vote (proposal-id uint) (voter principal))
+  (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-member-tokens (member principal))
+  (default-to u0 (map-get? member-tokens member))
+)
+
+(define-read-only (get-proposal-count)
+  (var-get proposal-counter)
+)
+
+(define-read-only (get-voting-duration)
+  (var-get voting-duration)
+)
+
+(define-read-only (get-min-tokens-to-propose)
+  (var-get min-tokens-to-propose)
+)
+
+(define-read-only (has-voted (proposal-id uint) (voter principal))
+  (default-to false (map-get? proposal-voters { proposal-id: proposal-id, voter: tx-sender }))
+)
+
+(define-read-only (is-proposal-active (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal (let ((current-block stacks-block-height))
+               (and (>= current-block (get start-block proposal))
+                    (< current-block (get end-block proposal))))
+    false
+  )
+)
+
+(define-read-only (is-proposal-passed (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal (and (>= stacks-block-height (get end-block proposal))
+                  (> (get yes-votes proposal) (get no-votes proposal)))
+    false
+  )
+)
+
+(define-read-only (get-proposal-results (proposal-id uint))
+  (match (map-get? proposals proposal-id)
+    proposal (ok {
+      yes-votes: (get yes-votes proposal),
+      no-votes: (get no-votes proposal),
+      total-votes: (+ (get yes-votes proposal) (get no-votes proposal)),
+      passed: (> (get yes-votes proposal) (get no-votes proposal)),
+      executed: (get executed proposal)
+    })
+    ERR_PROPOSAL_NOT_FOUND
+  )
+)
