@@ -8,6 +8,8 @@
 (define-constant ERR_PROPOSAL_NOT_PASSED (err u106))
 (define-constant ERR_ALREADY_EXECUTED (err u107))
 (define-constant ERR_INVALID_DURATION (err u108))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u109))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u110))
 
 (define-data-var proposal-counter uint u0)
 (define-data-var min-tokens-to-propose uint u1000)
@@ -192,4 +194,92 @@
     })
     ERR_PROPOSAL_NOT_FOUND
   )
+)
+
+
+
+(define-map delegations
+  principal
+  principal
+)
+
+(define-map delegation-power
+  principal
+  uint
+)
+
+(define-public (delegate-voting-power (delegate principal))
+  (let (
+    (delegator-tokens (get-member-tokens tx-sender))
+    (current-delegate-power (default-to u0 (map-get? delegation-power delegate)))
+  )
+    (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (> delegator-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    
+    (match (map-get? delegations tx-sender)
+      old-delegate (map-set delegation-power old-delegate 
+                     (- (default-to u0 (map-get? delegation-power old-delegate)) delegator-tokens))
+      true
+    )
+    
+    (map-set delegations tx-sender delegate)
+    (map-set delegation-power delegate (+ current-delegate-power delegator-tokens))
+    (ok true)
+  )
+)
+
+(define-public (undelegate-voting-power)
+  (let (
+    (delegator-tokens (get-member-tokens tx-sender))
+  )
+    (match (map-get? delegations tx-sender)
+      delegate (begin
+        (map-delete delegations tx-sender)
+        (map-set delegation-power delegate 
+          (- (default-to u0 (map-get? delegation-power delegate)) delegator-tokens))
+        (ok true)
+      )
+      ERR_DELEGATION_NOT_FOUND
+    )
+  )
+)
+
+(define-public (vote-with-delegation (proposal-id uint) (support bool))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (voter-tokens (get-member-tokens tx-sender))
+    (delegated-power (default-to u0 (map-get? delegation-power tx-sender)))
+    (total-voting-power (+ voter-tokens delegated-power))
+    (current-block stacks-block-height)
+    (has-voted (default-to false (map-get? proposal-voters { proposal-id: proposal-id, voter: tx-sender })))
+  )
+    (asserts! (> total-voting-power u0) ERR_INSUFFICIENT_TOKENS)
+    (asserts! (not has-voted) ERR_ALREADY_VOTED)
+    (asserts! (>= current-block (get start-block proposal)) ERR_VOTING_ACTIVE)
+    (asserts! (< current-block (get end-block proposal)) ERR_VOTING_ENDED)
+    
+    (map-set votes { proposal-id: proposal-id, voter: tx-sender } 
+      { vote: support, tokens: total-voting-power })
+    (map-set proposal-voters { proposal-id: proposal-id, voter: tx-sender } true)
+    
+    (if support
+      (map-set proposals proposal-id 
+        (merge proposal { yes-votes: (+ (get yes-votes proposal) total-voting-power) }))
+      (map-set proposals proposal-id 
+        (merge proposal { no-votes: (+ (get no-votes proposal) total-voting-power) }))
+    )
+    (ok total-voting-power)
+  )
+)
+
+(define-read-only (get-delegate (delegator principal))
+  (map-get? delegations delegator)
+)
+
+(define-read-only (get-delegation-power (delegate principal))
+  (default-to u0 (map-get? delegation-power delegate))
+)
+
+(define-read-only (get-total-voting-power (member principal))
+  (+ (get-member-tokens member) (get-delegation-power member))
 )
