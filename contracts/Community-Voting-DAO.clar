@@ -11,6 +11,14 @@
 (define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u109))
 (define-constant ERR_DELEGATION_NOT_FOUND (err u110))
 
+(define-constant ERR_INVALID_CATEGORY (err u111))
+(define-constant ERR_INVALID_PRIORITY (err u112))
+
+(define-data-var category-counter-technical uint u0)
+(define-data-var category-counter-treasury uint u0)
+(define-data-var category-counter-governance uint u0)
+(define-data-var category-counter-community uint u0)
+
 (define-data-var proposal-counter uint u0)
 (define-data-var min-tokens-to-propose uint u1000)
 (define-data-var voting-duration uint u1440)
@@ -282,4 +290,94 @@
 
 (define-read-only (get-total-voting-power (member principal))
   (+ (get-member-tokens member) (get-delegation-power member))
+)
+
+
+(define-map proposal-categories
+  uint
+  uint
+)
+
+(define-map proposal-priorities
+  uint
+  uint
+)
+
+(define-map category-proposals
+  { category: uint, index: uint }
+  uint
+)
+
+(define-public (categorize-proposal (proposal-id uint) (category uint) (priority uint))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (asserts! (is-eq tx-sender (get proposer proposal)) ERR_NOT_AUTHORIZED)
+    (asserts! (< current-block (get start-block proposal)) ERR_VOTING_ACTIVE)
+    (asserts! (and (<= category u3) (>= category u0)) ERR_INVALID_CATEGORY)
+    (asserts! (and (<= priority u3) (>= priority u0)) ERR_INVALID_PRIORITY)
+    
+    (map-set proposal-categories proposal-id category)
+    (map-set proposal-priorities proposal-id priority)
+    
+    (let ((category-count (get-category-count category)))
+      (map-set category-proposals { category: category, index: category-count } proposal-id)
+      (update-category-counter category)
+    )
+    (ok true)
+  )
+)
+
+(define-private (update-category-counter (category uint))
+  (if (is-eq category u0)
+    (var-set category-counter-technical (+ (var-get category-counter-technical) u1))
+    (if (is-eq category u1)
+      (var-set category-counter-treasury (+ (var-get category-counter-treasury) u1))
+      (if (is-eq category u2)
+        (var-set category-counter-governance (+ (var-get category-counter-governance) u1))
+        (var-set category-counter-community (+ (var-get category-counter-community) u1))
+      )
+    )
+  )
+)
+
+(define-private (get-category-count (category uint))
+  (if (is-eq category u0)
+    (var-get category-counter-technical)
+    (if (is-eq category u1)
+      (var-get category-counter-treasury)
+      (if (is-eq category u2)
+        (var-get category-counter-governance)
+        (var-get category-counter-community)
+      )
+    )
+  )
+)
+
+(define-read-only (get-proposal-category (proposal-id uint))
+  (map-get? proposal-categories proposal-id)
+)
+
+(define-read-only (get-proposal-priority (proposal-id uint))
+  (map-get? proposal-priorities proposal-id)
+)
+
+(define-read-only (get-proposals-by-category (category uint))
+  (let ((count (get-category-count category)))
+    (map get-proposal-from-category-index (list u0 u1 u2 u3 u4))
+  )
+)
+
+(define-private (get-proposal-from-category-index (index uint))
+  (map-get? category-proposals { category: u0, index: index })
+)
+
+(define-read-only (get-category-counts)
+  {
+    technical: (var-get category-counter-technical),
+    treasury: (var-get category-counter-treasury),
+    governance: (var-get category-counter-governance),
+    community: (var-get category-counter-community)
+  }
 )
