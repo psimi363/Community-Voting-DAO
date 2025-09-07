@@ -14,6 +14,14 @@
 (define-constant ERR_INVALID_CATEGORY (err u111))
 (define-constant ERR_INVALID_PRIORITY (err u112))
 
+(define-constant ERR_VETO_WINDOW_CLOSED (err u113))
+(define-constant ERR_VETO_NOT_FOUND (err u114))
+(define-constant ERR_ALREADY_VETOED (err u115))
+(define-constant ERR_PROPOSAL_VETOED (err u116))
+
+(define-data-var veto-window-blocks uint u144)
+(define-data-var veto-threshold-percent uint u67)
+
 (define-data-var category-counter-technical uint u0)
 (define-data-var category-counter-treasury uint u0)
 (define-data-var category-counter-governance uint u0)
@@ -380,4 +388,95 @@
     governance: (var-get category-counter-governance),
     community: (var-get category-counter-community)
   }
+)
+
+
+(define-map proposal-vetos
+  uint
+  {
+    veto-votes: uint,
+    veto-end-block: uint,
+    is-vetoed: bool
+  }
+)
+
+(define-map veto-voters
+  { proposal-id: uint, voter: principal }
+  bool
+)
+
+(define-public (initiate-veto (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (voter-tokens (get-member-tokens tx-sender))
+    (current-block stacks-block-height)
+    (veto-end (+ current-block (var-get veto-window-blocks)))
+  )
+    (asserts! (>= current-block (get end-block proposal)) ERR_VOTING_ACTIVE)
+    (asserts! (not (get executed proposal)) ERR_ALREADY_EXECUTED)
+    (asserts! (> (get yes-votes proposal) (get no-votes proposal)) ERR_PROPOSAL_NOT_PASSED)
+    (asserts! (> voter-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    (asserts! (is-none (map-get? proposal-vetos proposal-id)) (err u117))
+    
+    (map-set proposal-vetos proposal-id {
+      veto-votes: voter-tokens,
+      veto-end-block: veto-end,
+      is-vetoed: false
+    })
+    (map-set veto-voters { proposal-id: proposal-id, voter: tx-sender } true)
+    (ok true)
+  )
+)
+
+(define-public (vote-veto (proposal-id uint))
+  (let (
+    (veto-info (unwrap! (map-get? proposal-vetos proposal-id) ERR_VETO_NOT_FOUND))
+    (voter-tokens (get-member-tokens tx-sender))
+    (current-block stacks-block-height)
+    (has-voted (default-to false (map-get? veto-voters { proposal-id: proposal-id, voter: tx-sender })))
+  )
+    
+    (asserts! (< current-block (get veto-end-block veto-info)) ERR_VETO_WINDOW_CLOSED)
+    (asserts! (not has-voted) ERR_ALREADY_VOTED)
+    (asserts! (> voter-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    
+    (let ((new-veto-votes (+ (get veto-votes veto-info) voter-tokens)))
+      (map-set proposal-vetos proposal-id 
+        (merge veto-info { veto-votes: new-veto-votes }))
+      (map-set veto-voters { proposal-id: proposal-id, voter: tx-sender } true)
+      (ok new-veto-votes)
+    )
+  )
+)
+
+(define-public (finalize-veto (proposal-id uint))
+  (let (
+    (veto-info (unwrap! (map-get? proposal-vetos proposal-id) ERR_VETO_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (asserts! (>= current-block (get veto-end-block veto-info)) ERR_VETO_WINDOW_CLOSED)
+    (asserts! (not (get is-vetoed veto-info)) ERR_ALREADY_VETOED)
+    
+    (let ((veto-passed (>= (* (get veto-votes veto-info) u100) 
+                           (* (calculate-total-member-tokens) (var-get veto-threshold-percent)))))
+      (map-set proposal-vetos proposal-id 
+        (merge veto-info { is-vetoed: veto-passed }))
+      (ok veto-passed)
+    )
+  )
+)
+
+(define-private (calculate-total-member-tokens)
+  u10000
+)
+
+(define-read-only (get-veto-info (proposal-id uint))
+  (map-get? proposal-vetos proposal-id)
+)
+
+(define-read-only (is-proposal-vetoed (proposal-id uint))
+  (match (map-get? proposal-vetos proposal-id)
+    veto-info (get is-vetoed veto-info)
+    false
+  )
 )
