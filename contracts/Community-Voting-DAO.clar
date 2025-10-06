@@ -480,3 +480,83 @@
     false
   )
 )
+
+(define-map vote-snapshots
+  { proposal-id: uint, voter: principal, snapshot-id: uint }
+  {
+    vote-type: bool,
+    tokens: uint,
+    block-height: uint,
+    timestamp: uint
+  }
+)
+
+(define-map vote-change-count
+  { proposal-id: uint, voter: principal }
+  uint
+)
+
+(define-map proposal-snapshot-metadata
+  uint
+  {
+    total-snapshots: uint,
+    last-snapshot-block: uint
+  }
+)
+
+(define-public (change-vote (proposal-id uint) (new-vote bool))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (voter-tokens (default-to u0 (map-get? member-tokens tx-sender)))
+    (current-block stacks-block-height)
+    (has-voted (default-to false (map-get? proposal-voters { proposal-id: proposal-id, voter: tx-sender })))
+    (change-count (default-to u0 (map-get? vote-change-count { proposal-id: proposal-id, voter: tx-sender })))
+    (old-vote-data (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
+  )
+    (asserts! (> voter-tokens u0) ERR_INSUFFICIENT_TOKENS)
+    (asserts! has-voted ERR_PROPOSAL_NOT_FOUND)
+    (asserts! (< current-block (get end-block proposal)) ERR_VOTING_ENDED)
+    
+    (let (
+      (old-vote-value (get vote (unwrap! old-vote-data ERR_PROPOSAL_NOT_FOUND)))
+      (old-tokens (get tokens (unwrap! old-vote-data ERR_PROPOSAL_NOT_FOUND)))
+      (snapshot-id (+ change-count u1))
+    )
+      (asserts! (not (is-eq old-vote-value new-vote)) (err u200))
+      
+      (map-set vote-snapshots 
+        { proposal-id: proposal-id, voter: tx-sender, snapshot-id: snapshot-id }
+        { vote-type: new-vote, tokens: voter-tokens, block-height: current-block, timestamp: stacks-block-height }
+      )
+      
+      (map-set vote-change-count { proposal-id: proposal-id, voter: tx-sender } snapshot-id)
+      
+      (map-set votes { proposal-id: proposal-id, voter: tx-sender } { vote: new-vote, tokens: voter-tokens })
+      
+      (if old-vote-value
+        (map-set proposals proposal-id (merge proposal { yes-votes: (- (get yes-votes proposal) old-tokens) }))
+        (map-set proposals proposal-id (merge proposal { no-votes: (- (get no-votes proposal) old-tokens) }))
+      )
+      
+      (if new-vote
+        (map-set proposals proposal-id (merge proposal { yes-votes: (+ (get yes-votes proposal) voter-tokens) }))
+        (map-set proposals proposal-id (merge proposal { no-votes: (+ (get no-votes proposal) voter-tokens) }))
+      )
+      
+      (ok snapshot-id)
+    )
+  )
+)
+
+(define-read-only (get-vote-history (proposal-id uint) (voter principal))
+  (let ((total-changes (default-to u0 (map-get? vote-change-count { proposal-id: proposal-id, voter: voter }))))
+    (ok { 
+      total-changes: total-changes,
+      current-vote: (map-get? votes { proposal-id: proposal-id, voter: voter })
+    })
+  )
+)
+
+(define-read-only (get-vote-snapshot (proposal-id uint) (voter principal) (snapshot-id uint))
+  (map-get? vote-snapshots { proposal-id: proposal-id, voter: voter, snapshot-id: snapshot-id })
+)
